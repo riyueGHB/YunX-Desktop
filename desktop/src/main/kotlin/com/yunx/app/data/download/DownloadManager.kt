@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -1087,8 +1088,15 @@ class DownloadManager(
                         (it.name.startsWith("seg_") && it.name.endsWith(".part"))
                 }
                 ?.sumOf { it.length() } ?: 0L
-            val t = dao.get(id)
-            if (t != null && real > t.downloadedSize) {
+            val t = dao.get(id) ?: return@launch
+            // ★ 已完成/已失败的任务不能被「暂停」覆盖：点击暂停时任务恰好刚收尾，旧逻辑会把
+            //   COMPLETED 改写成 PAUSED，删任务时无法连带删本地文件，重下同名文件就会多出一份（上游 #320）
+            if (t.status == DownloadTaskEntity.STATUS_COMPLETED ||
+                t.status == DownloadTaskEntity.STATUS_FAILED
+            ) {
+                return@launch
+            }
+            if (real > t.downloadedSize) {
                 dao.updateProgress(id, DownloadTaskEntity.STATUS_PAUSED, real, t.totalSize)
             } else {
                 dao.updateStatus(id, DownloadTaskEntity.STATUS_PAUSED)
@@ -1316,6 +1324,13 @@ class DownloadManager(
     /** 转发暂停给引擎 */
     private fun pauseEngineTask(id: Long, engineId: String) {
         scope.launch {
+            // 已完成/已失败的任务不能被「暂停」覆盖（上游 #320）
+            val t = dao.get(id) ?: return@launch
+            if (t.status == DownloadTaskEntity.STATUS_COMPLETED ||
+                t.status == DownloadTaskEntity.STATUS_FAILED
+            ) {
+                return@launch
+            }
             runCatching { withContext(Dispatchers.IO) { GopeedEngine.pauseTask(engineId) } }
                 .onFailure { Log.w(TAG, "引擎暂停失败：${it.message}") }
             dao.updateStatus(id, DownloadTaskEntity.STATUS_PAUSED)
@@ -2180,14 +2195,15 @@ class DownloadManager(
         val completedElasticRanges = mutableListOf<LongRange>()
         // ★ 续传前先净化分片目录：弹性块只保留「区间落在当前弹性区内且长度恰等于区间长度」的完整块。
         //   越界 / 落在主池区（旧计划残留）/ 不完整 / 超长的块一律删除重下 —— finalChunkFiles 会把磁盘上
-        //   的 seg 全部按起点排序合并，残留块夹在里面就会多写重复字节 → 大小校验失败（#165）。
+        //   的 seg 全部按起点排序合并，残留块夹在里面就会多写重复字节 → 大小校验失败（#165/#126）。
+        val elasticCandidates = mutableListOf<Pair<File, LongRange>>()
         chunkDir.listFiles { f -> f.name.startsWith("seg_") && f.name.endsWith(".part") }?.forEach { f ->
             val range = parseSegRange(f)
             val expectedLen = if (range != null) range.last - range.first + 1 else 0L
             if (range != null && expectedLen > 0L && range.first >= elasticStart && range.last < total &&
                 f.length() == expectedLen
             ) {
-                completedElasticRanges += range
+                elasticCandidates += f to range
             } else {
                 Log.w(
                     TAG,
@@ -2196,7 +2212,22 @@ class DownloadManager(
                 f.delete()
             }
         }
-        completedElasticRanges.sortBy { it.first }
+        // 重叠的完整块（不同轮次按不同块大小切出的交错区间）不能同时参与合并，否则同一段字节会被写两遍
+        // → 合并总字节超过 total（#126 报的「实际比期望多出几百 MB」）；保留靠前的一块，重叠的靠后块删掉重下。
+        elasticCandidates.sortBy { it.second.first }
+        var coveredUntil = elasticStart - 1
+        for ((f, range) in elasticCandidates) {
+            if (range.first <= coveredUntil) {
+                Log.w(
+                    TAG,
+                    "runTask: id=$id 删除与已完成区间重叠的弹性分片 ${f.name}（已覆盖到 $coveredUntil）"
+                )
+                f.delete()
+            } else {
+                completedElasticRanges += range
+                coveredUntil = range.last
+            }
+        }
         val elasticAllocator = ElasticAllocator(total, elasticStart, actualWorkers, chunkSize, completedElasticRanges)
 
         // 统计已有 part/seg 大小（断点续传起点）。
@@ -3760,21 +3791,25 @@ class DownloadManager(
             // 合并写入结束（成功或失败）：释放目标盘的预留名额
             synchronized(spaceGuardLock) { mergingDestBytes.remove(id) }
         }
-        completeWithAvg(id, savedPath, total)
-        DiagnosticLog.log(
-            DiagnosticLog.DOWNLOAD, "task_complete", taskId = id, status = "completed", size = total,
-            summary = "合并完成 path=$savedPath 分片数=${chunkFiles.size}"
-        )
-        Log.d(TAG, "finishDownload: id=$id 下载完成 savedPath=$savedPath size=$total")
-        taskCallbacks.remove(id)?.let { cb ->
-            runCatching { cb() }
+        // ★ 文件已 commit 落盘：后续记账/清理必须不可取消，否则此刻点「暂停」会让协程在
+        //   completeWithAvg 前被取消，任务停在 PAUSED 且库里没有本地文件路径（上游 #320）
+        withContext(NonCancellable) {
+            completeWithAvg(id, savedPath, total)
+            DiagnosticLog.log(
+                DiagnosticLog.DOWNLOAD, "task_complete", taskId = id, status = "completed", size = total,
+                summary = "合并完成 path=$savedPath 分片数=${chunkFiles.size}"
+            )
+            Log.d(TAG, "finishDownload: id=$id 下载完成 savedPath=$savedPath size=$total")
+            taskCallbacks.remove(id)?.let { cb ->
+                runCatching { cb() }
+            }
+            _stats.update { it - id }
+            chunkDir.deleteRecursively()
+            DownloadDebugLog.record(
+                id, "清理临时文件",
+                "删除分片目录 ${chunkDir.name}（${chunkFiles.size} 片）"
+            )
         }
-        _stats.update { it - id }
-        chunkDir.deleteRecursively()
-        DownloadDebugLog.record(
-            id, "清理临时文件",
-            "删除分片目录 ${chunkDir.name}（${chunkFiles.size} 片）"
-        )
     }
 
     /**
